@@ -1,42 +1,84 @@
-name: Deploy site to GitHub Pages
+name: Deploy Dope Media site to GitHub Pages
 
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
+# Least privilege by default; the deploy job adds what it needs.
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
+# One deploy at a time; never cancel a deploy that is already running.
 concurrency:
-  group: pages
-  cancel-in-progress: true
+  group: pages-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  deploy:
+  build:
+    name: Validate and package
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Check required files
+      - name: Validate site
+        shell: bash
         run: |
-          test -f index.html
-          test -d assets
+          set -euo pipefail
+          test -f index.html || { echo "::error::index.html is missing"; exit 1; }
+          test -d assets     || { echo "::error::assets/ is missing"; exit 1; }
 
-      - name: Set up Pages
-        uses: actions/configure-pages@v5
+          # Every local assets/ file referenced by index.html must exist
+          # (case-sensitive, as on GitHub Pages).
+          missing=0
+          while read -r f; do
+            if [ ! -f "$f" ]; then
+              echo "::error file=index.html::Referenced file not found: $f"
+              missing=1
+            fi
+          done < <(grep -oE 'assets/[A-Za-z0-9._/-]+\.[A-Za-z0-9]+' index.html | sort -u)
+          [ "$missing" -eq 0 ] || exit 1
 
-      - name: Upload site
+          # Pages artifacts are limited to 1 GB.
+          size_mb=$(du -sm index.html assets | awk '{s+=$1} END {print s}')
+          echo "Site size: ${size_mb} MB"
+          [ "$size_mb" -lt 1000 ] || { echo "::error::Site exceeds 1 GB"; exit 1; }
+
+      - name: Stage files to publish
+        run: |
+          set -euo pipefail
+          mkdir _site
+          cp index.html _site/
+          cp -r assets _site/assets
+          # Include these only if you add them later.
+          for f in CNAME robots.txt sitemap.xml 404.html favicon.ico; do
+            [ -f "$f" ] && cp "$f" _site/ || true
+          done
+          touch _site/.nojekyll
+
+      - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: .
+          path: _site
 
+  deploy:
+    name: Deploy to GitHub Pages
+    # Pull requests only validate; they never publish.
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - name: Deploy
         id: deployment
         uses: actions/deploy-pages@v4
